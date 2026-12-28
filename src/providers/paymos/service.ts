@@ -4,8 +4,9 @@ import {
   extractSignatureHeader,
   formatPaymosDecimal,
   mapInvoiceStatusToMedusa,
-  mapWebhookEventToMedusaAction,
+  mapWebhookToMedusaAction,
   normalizeNetworkCode,
+  resolveExpectedIsTestFromCredentials,
 } from "../../mapper.js";
 import type {
   AuthorizePaymentInput,
@@ -68,6 +69,7 @@ export class PaymosPaymentProviderService {
 
   protected readonly container: PaymosContainer;
   protected readonly config: PaymosProviderOptions;
+  protected readonly expectedIsTest_: boolean;
   protected readonly logger_?: MedusaLogger;
   protected readonly client_: PaymosSdkLike;
   protected readonly webhookVerifier_?: WebhookVerifier;
@@ -87,6 +89,7 @@ export class PaymosPaymentProviderService {
         throw new Error(`Paymos payment provider requires a non-empty "${key}" option.`);
       }
     }
+    resolveExpectedIsTestFromCredentials(options.apiKey as string, options.apiSecret as string);
     if (options.defaultNetwork !== undefined && options.defaultNetwork !== null && options.defaultNetwork !== "") {
       normalizeNetworkCode(String(options.defaultNetwork));
     }
@@ -96,6 +99,7 @@ export class PaymosPaymentProviderService {
     PaymosPaymentProviderService.validateOptions(options as unknown as Record<string, unknown>);
     this.container = container || {};
     this.config = options;
+    this.expectedIsTest_ = resolveExpectedIsTestFromCredentials(options.apiKey, options.apiSecret);
     this.logger_ = container?.logger;
     this.client_ =
       container?.paymosClient ??
@@ -143,6 +147,7 @@ export class PaymosPaymentProviderService {
       clientId: input.context?.customer?.email ?? input.context?.customer?.id ?? null,
     });
 
+    this.assertInvoiceMatchesProvider(invoice, "initiatePayment");
     const data = this.toSessionData(invoice, sessionId);
     return {
       id: invoice.invoiceId,
@@ -153,8 +158,37 @@ export class PaymosPaymentProviderService {
 
   async authorizePayment(input: AuthorizePaymentInput): Promise<AuthorizePaymentOutput> {
     const invoiceId = this.requireInvoiceId(input.data);
+    if (!this.matchesStoredSessionEnvironment(input.data)) {
+      this.logger_?.warn?.(
+        `Paymos authorizePayment rejected session environment mismatch for invoice ${invoiceId}.`
+      );
+      return {
+        status: "error",
+        data: {
+          ...(input.data ?? {}),
+          invoice_id: invoiceId,
+          status: "error",
+        },
+      };
+    }
+
     const invoice = await this.client_.invoices.get(invoiceId);
     const sessionId = String(input.data?.session_id ?? invoice.order?.externalId ?? invoiceId);
+    if (!this.matchesExpectedInvoice(invoice)) {
+      this.logger_?.warn?.(
+        `Paymos authorizePayment rejected environment/project mismatch for invoice ${invoiceId}.`
+      );
+      return {
+        status: "error",
+        data: {
+          ...(input.data ?? {}),
+          invoice_id: invoiceId,
+          session_id: sessionId,
+          status: "error",
+        },
+      };
+    }
+
     const data = this.toSessionData(invoice, sessionId);
     return {
       status: mapInvoiceStatusToMedusa(invoice.status),
@@ -164,7 +198,14 @@ export class PaymosPaymentProviderService {
 
   async capturePayment(input: CapturePaymentInput): Promise<CapturePaymentOutput> {
     const invoiceId = this.requireInvoiceId(input.data);
+    if (!this.matchesStoredSessionEnvironment(input.data)) {
+      throw new Error(
+        `Paymos capturePayment rejected session environment mismatch for invoice ${invoiceId}.`
+      );
+    }
+
     const invoice = await this.client_.invoices.get(invoiceId);
+    this.assertInvoiceMatchesProvider(invoice, "capturePayment");
     const sessionId = String(input.data?.session_id ?? invoice.order?.externalId ?? invoiceId);
     return {
       data: this.toSessionData(invoice, sessionId),
@@ -197,8 +238,37 @@ export class PaymosPaymentProviderService {
 
   async getPaymentStatus(input: GetPaymentStatusInput): Promise<GetPaymentStatusOutput> {
     const invoiceId = this.requireInvoiceId(input.data);
+    if (!this.matchesStoredSessionEnvironment(input.data)) {
+      this.logger_?.warn?.(
+        `Paymos getPaymentStatus rejected session environment mismatch for invoice ${invoiceId}.`
+      );
+      return {
+        status: "error",
+        data: {
+          ...(input.data ?? {}),
+          invoice_id: invoiceId,
+          status: "error",
+        },
+      };
+    }
+
     const invoice = await this.client_.invoices.get(invoiceId);
     const sessionId = String(input.data?.session_id ?? invoice.order?.externalId ?? invoiceId);
+    if (!this.matchesExpectedInvoice(invoice)) {
+      this.logger_?.warn?.(
+        `Paymos getPaymentStatus rejected environment/project mismatch for invoice ${invoiceId}.`
+      );
+      return {
+        status: "error",
+        data: {
+          ...(input.data ?? {}),
+          invoice_id: invoiceId,
+          session_id: sessionId,
+          status: "error",
+        },
+      };
+    }
+
     return {
       status: mapInvoiceStatusToMedusa(invoice.status),
       data: this.toSessionData(invoice, sessionId),
@@ -216,8 +286,29 @@ export class PaymosPaymentProviderService {
 
   async refundPayment(input: RefundPaymentInput): Promise<RefundPaymentOutput> {
     const invoiceId = this.requireInvoiceId(input.data);
-    const externalOrderId = `medusa_refund_${invoiceId}_${randomUUID().slice(0, 8)}`;
-    const refund = await this.client_.refunds.create(invoiceId, "full", externalOrderId);
+    const requested = formatPaymosDecimal(input.amount);
+    const invoice = await this.client_.invoices.get(invoiceId);
+    this.assertInvoiceMatchesProvider(invoice, "refundPayment");
+    const { order, status } = invoice;
+    // "full" returns everything the buyer sent, so on an overpaid invoice it is more than the order amount.
+    if (status !== "paid") {
+      throw new Error(
+        `Paymos invoice ${invoiceId} is ${status}, so its refund would differ from the order amount. ` +
+          "Nothing was refunded. Refund it in the Paymos dashboard."
+      );
+    }
+    // Paymos refunds the whole invoice only. Sending "full" for a smaller amount would pay the buyer
+    // more than the merchant asked for.
+    if (requested !== formatPaymosDecimal(order.amount)) {
+      throw new Error(
+        `Paymos can only refund the full ${order.amount} ${order.currency}. ` +
+          `Nothing was refunded for the requested ${requested} ${order.currency}.`
+      );
+    }
+
+    // Medusa repeats a refund with the same key, so a retry reaches the same Paymos refund.
+    const refundKey = input.context?.idempotency_key?.trim() || invoiceId;
+    const refund = await this.client_.refunds.create(invoiceId, "full", `medusa_refund_${refundKey}`);
     return {
       data: {
         ...(input.data ?? {}),
@@ -261,13 +352,16 @@ export class PaymosPaymentProviderService {
         : JSON.stringify(payload.data ?? {});
 
     const event = this.webhookVerifier_.constructEvent<Record<string, unknown>>(signatureHeader, rawBody);
-    const action = mapWebhookEventToMedusaAction(event.eventType);
+    const dataObj = (event.data ?? {}) as Record<string, unknown>;
+    const action = mapWebhookToMedusaAction(event.eventType, dataObj, {
+      expectedIsTest: this.expectedIsTest_,
+      expectedProjectId: this.config.projectId,
+    });
 
     if (action === "not_supported") {
       return { action };
     }
 
-    const dataObj = (event.data ?? {}) as Record<string, unknown>;
     const orderObj = (dataObj.order ?? {}) as Record<string, unknown>;
     const sessionId = String(
       orderObj.externalId ?? orderObj.external_id ?? dataObj.externalOrderId ?? dataObj.invoiceId ?? dataObj.id ?? ""
@@ -278,6 +372,38 @@ export class PaymosPaymentProviderService {
       return { action: "not_supported" };
     }
 
+    if (action === "captured") {
+      const invoiceIdRaw = dataObj.invoiceId ?? dataObj.invoice_id ?? dataObj.id;
+      const invoiceId = typeof invoiceIdRaw === "string" ? invoiceIdRaw.trim() : "";
+      if (!invoiceId) {
+        return { action: "not_supported" };
+      }
+
+      let remoteInvoice: Invoice;
+      try {
+        remoteInvoice = await this.client_.invoices.get(invoiceId);
+      } catch (error) {
+        this.logger_?.warn?.(
+          `Paymos webhook reverse-verify failed for invoice ${invoiceId}: ${String(error)}`
+        );
+        return { action: "not_supported" };
+      }
+
+      if (
+        !this.matchesExpectedInvoice(remoteInvoice) ||
+        remoteInvoice.invoiceId !== invoiceId ||
+        mapInvoiceStatusToMedusa(remoteInvoice.status) !== "captured" ||
+        (typeof remoteInvoice.order?.externalId === "string" &&
+          remoteInvoice.order.externalId.trim() !== "" &&
+          remoteInvoice.order.externalId !== sessionId)
+      ) {
+        this.logger_?.warn?.(
+          `Paymos webhook reverse-verify rejected invoice ${invoiceId} due to environment, project, status, or session mismatch.`
+        );
+        return { action: "not_supported" };
+      }
+    }
+
     return {
       action,
       data: {
@@ -285,6 +411,44 @@ export class PaymosPaymentProviderService {
         amount: String(amountRaw),
       },
     };
+  }
+
+  protected matchesStoredSessionEnvironment(data?: Record<string, unknown>): boolean {
+    if (!data || !Object.prototype.hasOwnProperty.call(data, "is_test")) {
+      return true;
+    }
+    return typeof data.is_test === "boolean" && data.is_test === this.expectedIsTest_;
+  }
+
+  protected matchesExpectedInvoice(invoice: Invoice | null | undefined): boolean {
+    if (!invoice || typeof invoice !== "object") {
+      return false;
+    }
+    if (typeof invoice.isTest !== "boolean" || invoice.isTest !== this.expectedIsTest_) {
+      return false;
+    }
+    if (typeof invoice.projectId !== "string" || invoice.projectId.trim() !== this.config.projectId.trim()) {
+      return false;
+    }
+    return true;
+  }
+
+  protected assertInvoiceMatchesProvider(invoice: Invoice, operation: string): void {
+    if (!invoice || typeof invoice !== "object" || typeof invoice.isTest !== "boolean") {
+      throw new Error(`Paymos invoice is missing a boolean isTest flag during ${operation}.`);
+    }
+    if (invoice.isTest !== this.expectedIsTest_) {
+      throw new Error(
+        `Paymos invoice ${invoice.invoiceId} environment mismatch during ${operation}: ` +
+          `expected is_test=${String(this.expectedIsTest_)}, received is_test=${String(invoice.isTest)}.`
+      );
+    }
+    if (typeof invoice.projectId !== "string" || invoice.projectId.trim() !== this.config.projectId.trim()) {
+      throw new Error(
+        `Paymos invoice ${invoice.invoiceId} project mismatch during ${operation}: ` +
+          `expected ${this.config.projectId}, received ${String(invoice.projectId ?? "")}.`
+      );
+    }
   }
 
   protected getInvoiceId(data?: Record<string, unknown>): string | undefined {
@@ -311,6 +475,8 @@ export class PaymosPaymentProviderService {
       currency: invoice.order?.currency ?? "",
       network: invoice.order?.network ?? null,
       external_order_id: invoice.order?.externalId ?? sessionId,
+      is_test: invoice.isTest,
+      project_id: invoice.projectId,
     };
   }
 }

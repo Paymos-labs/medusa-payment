@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+## [1.0.1] - 2026-12-28
+
+- fix(plugins): document cross-environment isolation releases for 9 newly onboarded mirrors
+
+### Security
+- Enforce strict configured environment (`live` vs `sandbox`) isolation and strict boolean `is_test` verification across payment authorization, capture, status sync, webhook processing, and refunds.
+
 ## 1.0.0 — 2026-12-06
 
 ### Added

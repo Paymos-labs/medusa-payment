@@ -17,6 +17,9 @@ export type MedusaPaymentAction =
   | "canceled"
   | "not_supported";
 
+/** Medusa's BigNumberInput: a plain number or string, a BigNumber, or the raw stored value. */
+export type MedusaAmount = string | number | { value: string | number } | { toString(): string };
+
 export interface MedusaLogger {
   info?(message: string): void;
   warn?(message: string): void;
@@ -44,6 +47,8 @@ export interface PaymosSessionData extends Record<string, unknown> {
   currency: string;
   network?: string | null;
   external_order_id: string;
+  is_test?: boolean;
+  project_id?: string;
   refund_id?: string;
 }
 
@@ -110,8 +115,11 @@ export interface GetPaymentStatusOutput {
 }
 
 export interface RefundPaymentInput {
-  amount: string | number | { toString(): string };
+  amount: MedusaAmount;
   data?: Record<string, unknown>;
+  context?: {
+    idempotency_key?: string;
+  };
 }
 
 export interface RefundPaymentOutput {
