@@ -20,6 +20,22 @@ export const PAYMOS_SUPPORTED_NETWORKS: readonly NetworkCode[] = [
   "PLASMA",
 ] as const;
 
+/**
+ * Canonical Paymos crypto pricing currencies that accept an explicit `network` on invoice creation.
+ * Fiat currencies (USD, EUR, etc.) MUST NOT send `network`.
+ */
+export const PAYMOS_CRYPTO_CURRENCIES: readonly string[] = [
+  "USDT",
+  "USDC",
+  "USD1",
+  "DAI",
+  "XAUT",
+] as const;
+
+export function isPaymosCryptoCurrency(currency: string): boolean {
+  return PAYMOS_CRYPTO_CURRENCIES.includes(String(currency || "").trim().toUpperCase());
+}
+
 const DECIMAL_RE = /^[+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)$/;
 
 /**

@@ -2,7 +2,18 @@ import { createHmac } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import type { Invoice, Refund } from "@paymos/sdk";
+import {
+  ApiError,
+  AuthenticationError,
+  NotFoundError,
+  PermissionError,
+  RateLimitError,
+  ServerError,
+  UnavailableError,
+  ValidationError,
+  type Invoice,
+  type Refund,
+} from "@paymos/sdk";
 import providerModule, {
   PAYMOS_SUPPORTED_NETWORKS,
   PaymosPaymentProviderService,
@@ -12,7 +23,7 @@ import providerModule, {
   normalizeNetworkCode,
   type PaymosSdkLike,
 } from "../src/index.js";
-import { mapWebhookToMedusaAction } from "../src/mapper.js";
+import { isPaymosCryptoCurrency, mapWebhookToMedusaAction } from "../src/mapper.js";
 
 function makeInvoice(overrides: Partial<Invoice> = {}): Invoice {
   return {
@@ -468,5 +479,385 @@ describe("PaymosPaymentProviderService lifecycle", () => {
     await expect(
       liveSvcForeignProject.capturePayment({ data: { invoice_id: "inv_foreign_1" } })
     ).rejects.toThrow(/project mismatch/i);
+  });
+
+  it("B9-07: capturePayment refuses unsettled invoices and succeeds only on paid/paid_over", async () => {
+    for (const unsettled of ["awaiting_client", "awaiting_payment", "confirming", "expired", "cancelled", "underpaid"] as const) {
+      const sdk = makeMockSdk({ status: unsettled, isFinal: unsettled === "expired" || unsettled === "cancelled" || unsettled === "underpaid" });
+      const svc = new PaymosPaymentProviderService({ paymosClient: sdk }, BASE_OPTIONS);
+      await expect(
+        svc.capturePayment({ data: { invoice_id: "inv_test_123", session_id: "sess_001", is_test: true } })
+      ).rejects.toThrow(/cannot be captured/i);
+    }
+
+    for (const settled of ["paid", "paid_over"] as const) {
+      const sdk = makeMockSdk({ status: settled, isFinal: true });
+      const svc = new PaymosPaymentProviderService({ paymosClient: sdk }, BASE_OPTIONS);
+      const out = await svc.capturePayment({
+        data: { invoice_id: "inv_test_123", session_id: "sess_001", is_test: true },
+      });
+      expect(out.data.status).toBe(settled);
+    }
+  });
+
+  it("D8-03: initiatePayment omits network for fiat currencies even with defaultNetwork and passes network for crypto currencies", async () => {
+    expect(isPaymosCryptoCurrency("USDT")).toBe(true);
+    expect(isPaymosCryptoCurrency("usdc")).toBe(true);
+    expect(isPaymosCryptoCurrency("USD1")).toBe(true);
+    expect(isPaymosCryptoCurrency("DAI")).toBe(true);
+    expect(isPaymosCryptoCurrency("XAUT")).toBe(true);
+    expect(isPaymosCryptoCurrency("USD")).toBe(false);
+    expect(isPaymosCryptoCurrency("EUR")).toBe(false);
+
+    const sdk = makeMockSdk({
+      order: { externalId: "sess_fiat_1", amount: "25", currency: "USD" },
+    });
+    const svc = new PaymosPaymentProviderService(
+      { paymosClient: sdk },
+      { ...BASE_OPTIONS, defaultNetwork: "TRC20" }
+    );
+
+    await svc.initiatePayment({
+      amount: "25.00",
+      currency_code: "usd",
+      data: { session_id: "sess_fiat_1", network: "TRC20" },
+    });
+    const fiatCall = vi.mocked(sdk.invoices.create).mock.calls[0][0];
+    expect(fiatCall.currency).toBe("USD");
+    expect("network" in fiatCall).toBe(false);
+
+    await svc.initiatePayment({
+      amount: "25.00",
+      currency_code: "usdc",
+      data: { session_id: "sess_crypto_1" },
+    });
+    const cryptoCall = vi.mocked(sdk.invoices.create).mock.calls[1][0];
+    expect(cryptoCall.currency).toBe("USDC");
+    expect(cryptoCall.network).toBe("TRC20");
+  });
+
+  it("B9-08: updatePayment preserves real session_id, revisions externalOrderId, re-checks failed cancels, and webhook maps back to base session_id", async () => {
+    const createdExternalIds: string[] = [];
+    const invoicesById = new Map<string, Invoice>();
+    let seq = 1;
+
+    const sdk: PaymosSdkLike = {
+      invoices: {
+        create: vi.fn(async (params) => {
+          createdExternalIds.push(params.externalOrderId);
+          const inv = makeInvoice({
+            invoiceId: `inv_rev_${seq++}`,
+            status: "awaiting_client",
+            isFinal: false,
+            order: {
+              externalId: params.externalOrderId,
+              amount: params.amount,
+              currency: params.currency,
+            },
+          });
+          invoicesById.set(inv.invoiceId, inv);
+          return inv;
+        }),
+        get: vi.fn(async (id) => {
+          const found = invoicesById.get(id);
+          if (!found) throw new Error(`Unknown invoice ${id}`);
+          return found;
+        }),
+        cancel: vi.fn(async (id) => {
+          const found = invoicesById.get(id)!;
+          if (found.status === "expired" || found.status === "paid") {
+            throw new Error(`Cannot cancel invoice in status ${found.status}`);
+          }
+          const updated = { ...found, status: "cancelled" as const, isFinal: true };
+          invoicesById.set(id, updated);
+          return updated;
+        }),
+      },
+      refunds: {
+        create: vi.fn(),
+      },
+    };
+
+    const svc = new PaymosPaymentProviderService({ paymosClient: sdk }, BASE_OPTIONS);
+    const initial = await svc.initiatePayment({
+      amount: "10.00",
+      currency_code: "USD",
+      data: { session_id: "payses_real_123" },
+    });
+    expect(initial.data.session_id).toBe("payses_real_123");
+    expect(initial.data.external_order_id).toBe("payses_real_123");
+
+    // 1st update: cancels inv_rev_1 -> externalOrderId becomes payses_real_123:r1 while session_id stays payses_real_123
+    const upd1 = await svc.updatePayment({
+      amount: "20.00",
+      currency_code: "USD",
+      data: initial.data,
+    });
+    expect(upd1.data.session_id).toBe("payses_real_123");
+    expect(upd1.data.external_order_id).toBe("payses_real_123:r1");
+
+    // 2nd update when inv_rev_2 is already expired: cancel throws, get() confirms expired -> allowed, becomes :r2
+    invoicesById.set(String(upd1.data.invoice_id), {
+      ...invoicesById.get(String(upd1.data.invoice_id))!,
+      status: "expired",
+      isFinal: true,
+    });
+    const upd2 = await svc.updatePayment({
+      amount: "30.00",
+      currency_code: "USD",
+      data: upd1.data,
+    });
+    expect(upd2.data.session_id).toBe("payses_real_123");
+    expect(upd2.data.external_order_id).toBe("payses_real_123:r2");
+    expect(createdExternalIds).toEqual([
+      "payses_real_123",
+      "payses_real_123:r1",
+      "payses_real_123:r2",
+    ]);
+
+    // 3rd update when inv_rev_3 is already PAID: cancel throws, get() sees paid -> MUST throw (never supersede paid!)
+    invoicesById.set(String(upd2.data.invoice_id), {
+      ...invoicesById.get(String(upd2.data.invoice_id))!,
+      status: "paid",
+      isFinal: true,
+    });
+    await expect(
+      svc.updatePayment({ amount: "40.00", currency_code: "USD", data: upd2.data })
+    ).rejects.toThrow(/Cannot supersede Paymos invoice/i);
+
+    // Webhook for inv_rev_3 (external_id="payses_real_123:r2") resolves back to base session_id "payses_real_123"!
+    const ts = Math.floor(Date.now() / 1000);
+    const rawBody = JSON.stringify({
+      event_id: "evt_rev2_paid",
+      event_type: "invoice.paid",
+      version: 1,
+      occurred_at: ts,
+      data: {
+        invoice_id: String(upd2.data.invoice_id),
+        project_id: BASE_OPTIONS.projectId,
+        status: "paid",
+        is_test: true,
+        order: { external_id: "payses_real_123:r2", amount: "30", currency: "USD" },
+      },
+    });
+    const sig = createHmac("sha256", BASE_OPTIONS.webhookSecret).update(`${ts}.${rawBody}`).digest("hex");
+    const hookRes = await svc.getWebhookActionAndData({
+      data: JSON.parse(rawBody),
+      rawData: rawBody,
+      headers: { "X-Webhook-Signature": `t=${ts},v1=${sig}` },
+    });
+    expect(hookRes).toEqual({
+      action: "captured",
+      data: { session_id: "payses_real_123", amount: "30" },
+    });
+  });
+
+  it("B9-09: getWebhookActionAndData propagates invoices.get() 5xx/network errors, requires externalId, verifies amount/currency, and returns remote amount", async () => {
+    const signHook = (data: Record<string, unknown>) => {
+      const ts = Math.floor(Date.now() / 1000);
+      const rawBody = JSON.stringify({
+        event_id: "evt_b909",
+        event_type: "invoice.paid",
+        version: 1,
+        occurred_at: ts,
+        data,
+      });
+      const sig = createHmac("sha256", BASE_OPTIONS.webhookSecret).update(`${ts}.${rawBody}`).digest("hex");
+      return {
+        data: JSON.parse(rawBody) as Record<string, unknown>,
+        rawData: rawBody,
+        headers: { "X-Webhook-Signature": `t=${ts},v1=${sig}` },
+      };
+    };
+
+    // 1. Network / 5xx error during invoices.get() MUST propagate (NOT return 200 not_supported)
+    const failingSdk = makeMockSdk();
+    vi.mocked(failingSdk.invoices.get).mockRejectedValueOnce(new Error("ECONNRESET 503 upstream"));
+    const failingSvc = new PaymosPaymentProviderService({ paymosClient: failingSdk }, BASE_OPTIONS);
+    await expect(
+      failingSvc.getWebhookActionAndData(
+        signHook({
+          invoice_id: "inv_test_123",
+          project_id: "proj_001",
+          status: "paid",
+          is_test: true,
+          order: { external_id: "sess_001", amount: "49.5", currency: "USDT" },
+        })
+      )
+    ).rejects.toThrow(/ECONNRESET/);
+
+    // 2. Empty remoteInvoice.order.externalId MUST be rejected
+    const noExtSdk = makeMockSdk({
+      status: "paid",
+      isFinal: true,
+      order: { externalId: "", amount: "49.5", currency: "USDT" },
+    });
+    const noExtSvc = new PaymosPaymentProviderService({ paymosClient: noExtSdk }, BASE_OPTIONS);
+    expect(
+      await noExtSvc.getWebhookActionAndData(
+        signHook({
+          invoice_id: "inv_test_123",
+          project_id: "proj_001",
+          status: "paid",
+          is_test: true,
+          order: { external_id: "sess_001", amount: "49.5", currency: "USDT" },
+        })
+      )
+    ).toEqual({ action: "not_supported" });
+
+    // 3. Amount mismatch & currency mismatch between webhook and remoteInvoice MUST be rejected
+    const okSdk = makeMockSdk({
+      status: "paid",
+      isFinal: true,
+      order: { externalId: "sess_001", amount: "49.50", currency: "USDT" },
+    });
+    const okSvc = new PaymosPaymentProviderService({ paymosClient: okSdk }, BASE_OPTIONS);
+    expect(
+      await okSvc.getWebhookActionAndData(
+        signHook({
+          invoice_id: "inv_test_123",
+          project_id: "proj_001",
+          status: "paid",
+          is_test: true,
+          order: { external_id: "sess_001", amount: "0.01", currency: "USDT" },
+        })
+      )
+    ).toEqual({ action: "not_supported" });
+    expect(
+      await okSvc.getWebhookActionAndData(
+        signHook({
+          invoice_id: "inv_test_123",
+          project_id: "proj_001",
+          status: "paid",
+          is_test: true,
+          order: { external_id: "sess_001", amount: "49.5", currency: "EUR" },
+        })
+      )
+    ).toEqual({ action: "not_supported" });
+
+    // 4. Authoritative remoteInvoice.order.amount ("49.50") is returned even if webhook omitted order.amount
+    expect(
+      await okSvc.getWebhookActionAndData(
+        signHook({
+          invoice_id: "inv_test_123",
+          project_id: "proj_001",
+          status: "paid",
+          is_test: true,
+          order: { external_id: "sess_001", currency: "USDT" },
+        })
+      )
+    ).toEqual({
+      action: "captured",
+      data: { session_id: "sess_001", amount: "49.50" },
+    });
+  });
+
+  it("A10-08: enforces stored session env & remote invoice provider parity in cancel, delete, retrieve, update, and refund", async () => {
+    const liveOptions = {
+      apiKey: "pk_live_prod",
+      apiSecret: "sk_live_prod",
+      projectId: "proj_live_001",
+    };
+
+    // Stored sandbox session data rejected BEFORE hitting SDK
+    const untouchedSdk = makeMockSdk({
+      invoiceId: "inv_live_9",
+      projectId: "proj_live_001",
+      status: "paid",
+      isFinal: true,
+      isTest: false,
+    });
+    const liveSvc = new PaymosPaymentProviderService({ paymosClient: untouchedSdk }, liveOptions);
+    const badSessionData = { invoice_id: "inv_live_9", session_id: "sess_9", is_test: true };
+
+    await expect(liveSvc.cancelPayment({ data: badSessionData })).rejects.toThrow(/environment mismatch/i);
+    await expect(liveSvc.deletePayment({ data: badSessionData })).rejects.toThrow(/environment mismatch/i);
+    await expect(liveSvc.retrievePayment({ data: badSessionData })).rejects.toThrow(/environment mismatch/i);
+    await expect(
+      liveSvc.updatePayment({ amount: "10", currency_code: "USD", data: badSessionData })
+    ).rejects.toThrow(/environment mismatch/i);
+    await expect(
+      liveSvc.refundPayment({ amount: "49.5", data: badSessionData })
+    ).rejects.toThrow(/environment mismatch/i);
+    expect(untouchedSdk.invoices.cancel).not.toHaveBeenCalled();
+    expect(untouchedSdk.invoices.get).not.toHaveBeenCalled();
+
+    // Remote sandbox invoice returned by SDK rejected in cancel, delete, retrieve, update
+    const sbxRemoteSdk = makeMockSdk({
+      invoiceId: "inv_sbx_9",
+      projectId: "proj_live_001",
+      status: "awaiting_client",
+      isFinal: false,
+      isTest: true,
+    });
+    const liveSvcBadRemote = new PaymosPaymentProviderService({ paymosClient: sbxRemoteSdk }, liveOptions);
+    const neutralData = { invoice_id: "inv_sbx_9", session_id: "sess_9" };
+
+    await expect(liveSvcBadRemote.cancelPayment({ data: neutralData })).rejects.toThrow(/environment mismatch/i);
+    await expect(liveSvcBadRemote.deletePayment({ data: neutralData })).rejects.toThrow(/environment mismatch/i);
+    await expect(liveSvcBadRemote.retrievePayment({ data: neutralData })).rejects.toThrow(/environment mismatch/i);
+    await expect(
+      liveSvcBadRemote.updatePayment({ amount: "10", currency_code: "USD", data: neutralData })
+    ).rejects.toThrow(/environment mismatch/i);
+  });
+
+  it("R10-A4-08: getWebhookActionAndData returns not_supported on non-transient 4xx ApiError while propagating transient 408/429/5xx/network errors", async () => {
+    const signPaid = () => {
+      const ts = Math.floor(Date.now() / 1000);
+      const rawBody = JSON.stringify({
+        event_id: "evt_r10_a4_08",
+        event_type: "invoice.paid",
+        version: 1,
+        occurred_at: ts,
+        data: {
+          invoice_id: "inv_test_123",
+          project_id: "proj_001",
+          status: "paid",
+          is_test: true,
+          order: { external_id: "sess_001", amount: "49.5", currency: "USDT" },
+        },
+      });
+      const sig = createHmac("sha256", BASE_OPTIONS.webhookSecret).update(`${ts}.${rawBody}`).digest("hex");
+      return {
+        data: JSON.parse(rawBody) as Record<string, unknown>,
+        rawData: rawBody,
+        headers: { "X-Webhook-Signature": `t=${ts},v1=${sig}` },
+      };
+    };
+
+    const nonTransientErrors = [
+      new ValidationError(400, '{"code":"validation_failed"}', new Headers()),
+      new AuthenticationError(401, '{"code":"unauthorized"}', new Headers()),
+      new PermissionError(403, '{"code":"forbidden"}', new Headers()),
+      new NotFoundError(404, '{"code":"invoice_not_found"}', new Headers()),
+      new ApiError(409, '{"code":"conflict"}', new Headers()),
+      new ApiError(410, '{"code":"gone"}', new Headers()),
+      new ApiError(422, '{"code":"validation_failed"}', new Headers()),
+    ];
+
+    for (const err of nonTransientErrors) {
+      const warn = vi.fn();
+      const sdk = makeMockSdk();
+      vi.mocked(sdk.invoices.get).mockRejectedValueOnce(err);
+      const svc = new PaymosPaymentProviderService({ paymosClient: sdk, logger: { warn } }, BASE_OPTIONS);
+      const res = await svc.getWebhookActionAndData(signPaid());
+      expect(res).toEqual({ action: "not_supported" });
+      expect(warn).toHaveBeenCalledTimes(1);
+    }
+
+    const transientErrors = [
+      new ApiError(408, '{"code":"timeout"}', new Headers()),
+      new RateLimitError(429, '{"code":"rate_limited"}', new Headers()),
+      new ServerError(500, '{"code":"internal_error"}', new Headers()),
+      new UnavailableError(503, '{"code":"unavailable"}', new Headers()),
+      new Error("ECONNRESET upstream timeout"),
+    ];
+
+    for (const err of transientErrors) {
+      const sdk = makeMockSdk();
+      vi.mocked(sdk.invoices.get).mockRejectedValueOnce(err);
+      const svc = new PaymosPaymentProviderService({ paymosClient: sdk }, BASE_OPTIONS);
+      await expect(svc.getWebhookActionAndData(signPaid())).rejects.toThrow();
+    }
   });
 });

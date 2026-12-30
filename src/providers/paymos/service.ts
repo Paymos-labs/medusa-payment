@@ -3,6 +3,7 @@ import { Paymos, WebhookVerifier, type Invoice, type Refund } from "@paymos/sdk"
 import {
   extractSignatureHeader,
   formatPaymosDecimal,
+  isPaymosCryptoCurrency,
   mapInvoiceStatusToMedusa,
   mapWebhookToMedusaAction,
   normalizeNetworkCode,
@@ -123,32 +124,51 @@ export class PaymosPaymentProviderService {
   }
 
   async initiatePayment(input: InitiatePaymentInput): Promise<InitiatePaymentOutput> {
+    const sessionId =
+      (typeof input.data?.session_id === "string" && input.data.session_id.trim()) ||
+      (typeof input.context?.idempotency_key === "string" && input.context.idempotency_key.trim()) ||
+      `medusa_${randomUUID()}`;
+
+    return this.createInvoiceForSession(input, sessionId, sessionId, undefined, "initiatePayment");
+  }
+
+  protected async createInvoiceForSession(
+    input: Pick<InitiatePaymentInput, "amount" | "currency_code" | "context" | "data">,
+    sessionId: string,
+    externalOrderId: string,
+    revision: number | undefined,
+    operation: string
+  ): Promise<InitiatePaymentOutput> {
     const amount = formatPaymosDecimal(input.amount);
     const currency = String(input.currency_code || "").trim().toUpperCase();
     if (!currency) {
       throw new TypeError("currency_code is required to initiate a Paymos payment.");
     }
 
-    const sessionId =
-      (typeof input.data?.session_id === "string" && input.data.session_id.trim()) ||
-      (typeof input.context?.idempotency_key === "string" && input.context.idempotency_key.trim()) ||
-      `medusa_${randomUUID()}`;
+    // D8-03: send `network` ONLY for crypto-priced currencies (USDT, USDC, USD1, DAI, XAUT).
+    // Fiat invoices (USD, EUR, etc.) must omit `network` so Paymos API does not return HTTP 400.
+    const network = isPaymosCryptoCurrency(currency)
+      ? normalizeNetworkCode(
+          (typeof input.data?.network === "string" ? input.data.network : undefined) ??
+            this.config.defaultNetwork
+        )
+      : undefined;
 
-    const network = normalizeNetworkCode(
-      (typeof input.data?.network === "string" ? input.data.network : undefined) ?? this.config.defaultNetwork
-    );
-
-    const invoice = await this.client_.invoices.create({
+    const createPayload: Parameters<PaymosSdkLike["invoices"]["create"]>[0] = {
       projectId: this.config.projectId,
       amount,
       currency,
-      externalOrderId: sessionId,
-      network: network ?? null,
+      externalOrderId,
       clientId: input.context?.customer?.email ?? input.context?.customer?.id ?? null,
-    });
+    };
+    if (network !== undefined) {
+      createPayload.network = network;
+    }
 
-    this.assertInvoiceMatchesProvider(invoice, "initiatePayment");
-    const data = this.toSessionData(invoice, sessionId);
+    const invoice = await this.client_.invoices.create(createPayload);
+
+    this.assertInvoiceMatchesProvider(invoice, operation);
+    const data = this.toSessionData(invoice, sessionId, externalOrderId, revision);
     return {
       id: invoice.invoiceId,
       data,
@@ -206,7 +226,13 @@ export class PaymosPaymentProviderService {
 
     const invoice = await this.client_.invoices.get(invoiceId);
     this.assertInvoiceMatchesProvider(invoice, "capturePayment");
-    const sessionId = String(input.data?.session_id ?? invoice.order?.externalId ?? invoiceId);
+    // B9-07: require settled status ("captured") before returning capture success.
+    if (mapInvoiceStatusToMedusa(invoice.status) !== "captured") {
+      throw new Error(
+        `Paymos invoice ${invoiceId} is not settled (status="${invoice.status}") and cannot be captured.`
+      );
+    }
+    const sessionId = this.resolveBaseSessionId(input.data, invoice);
     return {
       data: this.toSessionData(invoice, sessionId),
     };
@@ -214,8 +240,14 @@ export class PaymosPaymentProviderService {
 
   async cancelPayment(input: CancelPaymentInput): Promise<CancelPaymentOutput> {
     const invoiceId = this.requireInvoiceId(input.data);
+    if (!this.matchesStoredSessionEnvironment(input.data)) {
+      throw new Error(
+        `Paymos cancelPayment rejected session environment mismatch for invoice ${invoiceId}.`
+      );
+    }
     const invoice = await this.client_.invoices.cancel(invoiceId, "Cancelled by Medusa store");
-    const sessionId = String(input.data?.session_id ?? invoice.order?.externalId ?? invoiceId);
+    this.assertInvoiceMatchesProvider(invoice, "cancelPayment");
+    const sessionId = this.resolveBaseSessionId(input.data, invoice);
     return {
       data: this.toSessionData(invoice, sessionId),
     };
@@ -226,14 +258,21 @@ export class PaymosPaymentProviderService {
     if (!invoiceId) {
       return { data: input.data ?? {} };
     }
+    if (!this.matchesStoredSessionEnvironment(input.data)) {
+      throw new Error(
+        `Paymos deletePayment rejected session environment mismatch for invoice ${invoiceId}.`
+      );
+    }
+    let invoice: Invoice;
     try {
-      const invoice = await this.client_.invoices.cancel(invoiceId, "Payment session deleted");
-      const sessionId = String(input.data?.session_id ?? invoice.order?.externalId ?? invoiceId);
-      return { data: this.toSessionData(invoice, sessionId) };
+      invoice = await this.client_.invoices.cancel(invoiceId, "Payment session deleted");
     } catch (error) {
       this.logger_?.warn?.(`Paymos invoice ${invoiceId} could not be cancelled on delete: ${String(error)}`);
       return { data: input.data ?? {} };
     }
+    this.assertInvoiceMatchesProvider(invoice, "deletePayment");
+    const sessionId = this.resolveBaseSessionId(input.data, invoice);
+    return { data: this.toSessionData(invoice, sessionId) };
   }
 
   async getPaymentStatus(input: GetPaymentStatusInput): Promise<GetPaymentStatusOutput> {
@@ -277,8 +316,14 @@ export class PaymosPaymentProviderService {
 
   async retrievePayment(input: RetrievePaymentInput): Promise<RetrievePaymentOutput> {
     const invoiceId = this.requireInvoiceId(input.data);
+    if (!this.matchesStoredSessionEnvironment(input.data)) {
+      throw new Error(
+        `Paymos retrievePayment rejected session environment mismatch for invoice ${invoiceId}.`
+      );
+    }
     const invoice = await this.client_.invoices.get(invoiceId);
-    const sessionId = String(input.data?.session_id ?? invoice.order?.externalId ?? invoiceId);
+    this.assertInvoiceMatchesProvider(invoice, "retrievePayment");
+    const sessionId = this.resolveBaseSessionId(input.data, invoice);
     return {
       data: this.toSessionData(invoice, sessionId),
     };
@@ -286,6 +331,11 @@ export class PaymosPaymentProviderService {
 
   async refundPayment(input: RefundPaymentInput): Promise<RefundPaymentOutput> {
     const invoiceId = this.requireInvoiceId(input.data);
+    if (!this.matchesStoredSessionEnvironment(input.data)) {
+      throw new Error(
+        `Paymos refundPayment rejected session environment mismatch for invoice ${invoiceId}.`
+      );
+    }
     const requested = formatPaymosDecimal(input.amount);
     const invoice = await this.client_.invoices.get(invoiceId);
     this.assertInvoiceMatchesProvider(invoice, "refundPayment");
@@ -309,6 +359,17 @@ export class PaymosPaymentProviderService {
     // Medusa repeats a refund with the same key, so a retry reaches the same Paymos refund.
     const refundKey = input.context?.idempotency_key?.trim() || invoiceId;
     const refund = await this.client_.refunds.create(invoiceId, "full", `medusa_refund_${refundKey}`);
+    if (
+      refund &&
+      typeof refund === "object" &&
+      Object.prototype.hasOwnProperty.call(refund, "isTest") &&
+      (typeof (refund as { isTest?: unknown }).isTest !== "boolean" ||
+        (refund as { isTest?: boolean }).isTest !== this.expectedIsTest_)
+    ) {
+      throw new Error(
+        `Paymos refund environment mismatch during refundPayment for invoice ${invoiceId}.`
+      );
+    }
     return {
       data: {
         ...(input.data ?? {}),
@@ -320,20 +381,49 @@ export class PaymosPaymentProviderService {
   }
 
   async updatePayment(input: UpdatePaymentInput): Promise<UpdatePaymentOutput> {
+    if (!this.matchesStoredSessionEnvironment(input.data)) {
+      throw new Error("Paymos updatePayment rejected session environment mismatch.");
+    }
+
     const existingId = this.getInvoiceId(input.data);
     if (existingId) {
       try {
-        await this.client_.invoices.cancel(existingId, "Superseded by updated Medusa payment session");
-      } catch {
-        // Ignore if already expired/cancelled
+        const cancelled = await this.client_.invoices.cancel(
+          existingId,
+          "Superseded by updated Medusa payment session"
+        );
+        this.assertInvoiceMatchesProvider(cancelled, "updatePayment");
+      } catch (cancelError) {
+        // B9-08: re-fetch the invoice and swallow cancel failure ONLY when already cancelled/expired.
+        const latest = await this.client_.invoices.get(existingId);
+        this.assertInvoiceMatchesProvider(latest, "updatePayment");
+        const latestStatus = String(latest.status).toLowerCase();
+        if (latestStatus !== "cancelled" && latestStatus !== "expired") {
+          throw new Error(
+            `Cannot supersede Paymos invoice ${existingId} in status "${latest.status}": ${String(cancelError)}`
+          );
+        }
       }
     }
-    const created = await this.initiatePayment({
-      amount: input.amount,
-      currency_code: input.currency_code,
-      context: input.context,
-      data: { ...(input.data ?? {}), session_id: `medusa_${randomUUID()}` },
-    });
+
+    // B9-08: preserve the real Medusa session_id and increment revision only on externalOrderId.
+    const rawSessionId =
+      (typeof input.data?.session_id === "string" && input.data.session_id.trim()) ||
+      (typeof input.data?.external_order_id === "string" &&
+        this.extractBaseSessionId(input.data.external_order_id.trim())) ||
+      (typeof input.context?.idempotency_key === "string" && input.context.idempotency_key.trim()) ||
+      `medusa_${randomUUID()}`;
+    const baseSessionId = this.extractBaseSessionId(rawSessionId);
+    const nextRev = this.resolveCurrentRevision(input.data) + 1;
+    const nextExternalOrderId = `${baseSessionId}:r${nextRev}`;
+
+    const created = await this.createInvoiceForSession(
+      input,
+      baseSessionId,
+      nextExternalOrderId,
+      nextRev,
+      "updatePayment"
+    );
     return {
       data: created.data,
       status: created.status,
@@ -363,12 +453,16 @@ export class PaymosPaymentProviderService {
     }
 
     const orderObj = (dataObj.order ?? {}) as Record<string, unknown>;
-    const sessionId = String(
-      orderObj.externalId ?? orderObj.external_id ?? dataObj.externalOrderId ?? dataObj.invoiceId ?? dataObj.id ?? ""
-    );
-    const amountRaw = orderObj.amount ?? dataObj.amount ?? "0";
+    const webhookExternalId = String(
+      orderObj.externalId ?? orderObj.external_id ?? dataObj.externalOrderId ?? dataObj.external_order_id ?? ""
+    ).trim();
+    const fallbackSessionId = String(
+      webhookExternalId || dataObj.invoiceId || dataObj.invoice_id || dataObj.id || ""
+    ).trim();
+    const webhookAmountRaw = orderObj.amount ?? dataObj.amount;
+    const webhookCurrencyRaw = orderObj.currency ?? dataObj.currency;
 
-    if (!sessionId) {
+    if (!fallbackSessionId) {
       return { action: "not_supported" };
     }
 
@@ -379,38 +473,118 @@ export class PaymosPaymentProviderService {
         return { action: "not_supported" };
       }
 
+      // B9-09 / R10-A4-08: return { action: "not_supported" } (HTTP 200) on non-transient 4xx
+      // reverse-verification errors (400..499 excl. 408/429), while propagating transient
+      // 408/429/>=500/network errors so Medusa returns non-200 and Paymos retries.
       let remoteInvoice: Invoice;
       try {
         remoteInvoice = await this.client_.invoices.get(invoiceId);
       } catch (error) {
-        this.logger_?.warn?.(
-          `Paymos webhook reverse-verify failed for invoice ${invoiceId}: ${String(error)}`
-        );
-        return { action: "not_supported" };
+        if (this.isNonTransientClientError(error)) {
+          const status = this.extractHttpStatus(error);
+          this.logger_?.warn?.(
+            `Paymos webhook reverse-verify for invoice ${invoiceId} received non-transient HTTP ${String(status)}; ignoring for manual review.`
+          );
+          return { action: "not_supported" };
+        }
+        throw error;
       }
+
+      const remoteExternalId =
+        typeof remoteInvoice.order?.externalId === "string"
+          ? remoteInvoice.order.externalId.trim()
+          : "";
+      const remoteAmountRaw = remoteInvoice.order?.amount;
+      const remoteCurrencyRaw = remoteInvoice.order?.currency;
 
       if (
         !this.matchesExpectedInvoice(remoteInvoice) ||
         remoteInvoice.invoiceId !== invoiceId ||
         mapInvoiceStatusToMedusa(remoteInvoice.status) !== "captured" ||
-        (typeof remoteInvoice.order?.externalId === "string" &&
-          remoteInvoice.order.externalId.trim() !== "" &&
-          remoteInvoice.order.externalId !== sessionId)
+        !remoteExternalId ||
+        (webhookExternalId !== "" && remoteExternalId !== webhookExternalId) ||
+        typeof remoteAmountRaw !== "string" ||
+        remoteAmountRaw.trim() === "" ||
+        typeof remoteCurrencyRaw !== "string" ||
+        remoteCurrencyRaw.trim() === ""
       ) {
         this.logger_?.warn?.(
-          `Paymos webhook reverse-verify rejected invoice ${invoiceId} due to environment, project, status, or session mismatch.`
+          `Paymos webhook reverse-verify rejected invoice ${invoiceId} due to environment, project, status, or order binding mismatch.`
         );
         return { action: "not_supported" };
       }
+
+      let remoteAmountCanonical: string;
+      try {
+        remoteAmountCanonical = formatPaymosDecimal(remoteAmountRaw);
+      } catch {
+        return { action: "not_supported" };
+      }
+      const remoteCurrency = remoteCurrencyRaw.trim().toUpperCase();
+
+      if (
+        webhookAmountRaw !== undefined &&
+        webhookAmountRaw !== null &&
+        String(webhookAmountRaw).trim() !== ""
+      ) {
+        let webhookAmountCanonical: string;
+        try {
+          webhookAmountCanonical = formatPaymosDecimal(webhookAmountRaw as string | number);
+        } catch {
+          return { action: "not_supported" };
+        }
+        if (webhookAmountCanonical !== remoteAmountCanonical) {
+          this.logger_?.warn?.(
+            `Paymos webhook reverse-verify rejected invoice ${invoiceId} due to order.amount mismatch.`
+          );
+          return { action: "not_supported" };
+        }
+      }
+
+      if (
+        webhookCurrencyRaw !== undefined &&
+        webhookCurrencyRaw !== null &&
+        String(webhookCurrencyRaw).trim() !== ""
+      ) {
+        if (String(webhookCurrencyRaw).trim().toUpperCase() !== remoteCurrency) {
+          this.logger_?.warn?.(
+            `Paymos webhook reverse-verify rejected invoice ${invoiceId} due to order.currency mismatch.`
+          );
+          return { action: "not_supported" };
+        }
+      }
+
+      return {
+        action,
+        data: {
+          session_id: this.extractBaseSessionId(remoteExternalId),
+          amount: remoteAmountRaw.trim(),
+        },
+      };
     }
 
     return {
       action,
       data: {
-        session_id: sessionId,
-        amount: String(amountRaw),
+        session_id: this.extractBaseSessionId(fallbackSessionId),
+        amount: String(webhookAmountRaw ?? "0"),
       },
     };
+  }
+
+  protected extractHttpStatus(error: unknown): number | undefined {
+    if (!error || typeof error !== "object") {
+      return undefined;
+    }
+    const candidate =
+      (error as { status?: unknown; statusCode?: unknown }).status ??
+      (error as { statusCode?: unknown }).statusCode;
+    return typeof candidate === "number" && Number.isInteger(candidate) ? candidate : undefined;
+  }
+
+  protected isNonTransientClientError(error: unknown): boolean {
+    const status = this.extractHttpStatus(error);
+    return status !== undefined && status >= 400 && status < 500 && status !== 408 && status !== 429;
   }
 
   protected matchesStoredSessionEnvironment(data?: Record<string, unknown>): boolean {
@@ -464,8 +638,49 @@ export class PaymosPaymentProviderService {
     return id;
   }
 
-  protected toSessionData(invoice: Invoice, sessionId: string): PaymosSessionData {
-    return {
+  protected extractBaseSessionId(value: string): string {
+    const match = /^(.+):r([1-9][0-9]*)$/.exec(value);
+    return match ? match[1] : value;
+  }
+
+  protected resolveCurrentRevision(data?: Record<string, unknown>): number {
+    let rev = 0;
+    if (
+      typeof data?.revision === "number" &&
+      Number.isSafeInteger(data.revision) &&
+      data.revision > rev
+    ) {
+      rev = data.revision;
+    }
+    if (typeof data?.external_order_id === "string") {
+      const match = /^.+:r([1-9][0-9]*)$/.exec(data.external_order_id.trim());
+      if (match) {
+        const parsed = Number(match[1]);
+        if (Number.isSafeInteger(parsed) && parsed > rev) {
+          rev = parsed;
+        }
+      }
+    }
+    return rev;
+  }
+
+  protected resolveBaseSessionId(data: Record<string, unknown> | undefined, invoice: Invoice): string {
+    if (typeof data?.session_id === "string" && data.session_id.trim() !== "") {
+      return this.extractBaseSessionId(data.session_id.trim());
+    }
+    if (typeof invoice.order?.externalId === "string" && invoice.order.externalId.trim() !== "") {
+      return this.extractBaseSessionId(invoice.order.externalId.trim());
+    }
+    return invoice.invoiceId;
+  }
+
+  protected toSessionData(
+    invoice: Invoice,
+    sessionId: string,
+    externalOrderId?: string,
+    revision?: number
+  ): PaymosSessionData {
+    const data: PaymosSessionData = {
       id: invoice.invoiceId,
       session_id: sessionId,
       invoice_id: invoice.invoiceId,
@@ -474,10 +689,14 @@ export class PaymosPaymentProviderService {
       amount: invoice.order?.amount ?? "",
       currency: invoice.order?.currency ?? "",
       network: invoice.order?.network ?? null,
-      external_order_id: invoice.order?.externalId ?? sessionId,
+      external_order_id: invoice.order?.externalId ?? externalOrderId ?? sessionId,
       is_test: invoice.isTest,
       project_id: invoice.projectId,
     };
+    if (revision !== undefined) {
+      data.revision = revision;
+    }
+    return data;
   }
 }
 
