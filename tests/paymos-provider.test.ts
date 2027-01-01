@@ -860,4 +860,146 @@ describe("PaymosPaymentProviderService lifecycle", () => {
       await expect(svc.getWebhookActionAndData(signPaid())).rejects.toThrow();
     }
   });
+
+  it("C2-01: enforces defaultNetwork as a server-side lock on crypto invoices and rejects shopper overrides", async () => {
+    const sdk = makeMockSdk();
+    const lockedSvc = new PaymosPaymentProviderService(
+      { paymosClient: sdk },
+      { ...BASE_OPTIONS, defaultNetwork: "trc20" as unknown as "TRC20" }
+    );
+
+    // Mismatched shopper network MUST be rejected before calling Paymos SDK
+    for (const badNetwork of ["NEAR", "near", "SOL", "base"]) {
+      await expect(
+        lockedSvc.initiatePayment({
+          amount: "49.50",
+          currency_code: "USDT",
+          context: { idempotency_key: "sess_lock_reject" },
+          data: { network: badNetwork },
+        })
+      ).rejects.toThrow("Requested payment network does not match configured defaultNetwork.");
+    }
+    expect(sdk.invoices.create).not.toHaveBeenCalled();
+
+    // Unsupported network code also fails closed before calling Paymos SDK
+    await expect(
+      lockedSvc.initiatePayment({
+        amount: "49.50",
+        currency_code: "USDT",
+        context: { idempotency_key: "sess_lock_invalid" },
+        data: { network: "UNKNOWN_CHAIN" },
+      })
+    ).rejects.toThrow(/Unsupported Paymos network code/);
+    expect(sdk.invoices.create).not.toHaveBeenCalled();
+
+    // Matching network (case/whitespace insensitive) and omitted/empty network use configured defaultNetwork
+    await lockedSvc.initiatePayment({
+      amount: "49.50",
+      currency_code: "USDT",
+      context: { idempotency_key: "sess_lock_match" },
+      data: { network: " trc20 " },
+    });
+    await lockedSvc.initiatePayment({
+      amount: "49.50",
+      currency_code: "USDC",
+      context: { idempotency_key: "sess_lock_empty" },
+      data: { network: "   " },
+    });
+    await lockedSvc.initiatePayment({
+      amount: "49.50",
+      currency_code: "DAI",
+      context: { idempotency_key: "sess_lock_omitted" },
+    });
+
+    expect(vi.mocked(sdk.invoices.create).mock.calls[0][0].network).toBe("TRC20");
+    expect(vi.mocked(sdk.invoices.create).mock.calls[1][0].network).toBe("TRC20");
+    expect(vi.mocked(sdk.invoices.create).mock.calls[2][0].network).toBe("TRC20");
+
+    // updatePayment also enforces defaultNetwork lock
+    await expect(
+      lockedSvc.updatePayment({
+        amount: "55.00",
+        currency_code: "USDT",
+        data: { session_id: "sess_lock_match", network: "NEAR" },
+      })
+    ).rejects.toThrow("Requested payment network does not match configured defaultNetwork.");
+
+    // Without defaultNetwork configured, shopper-provided network continues to work
+    const openSdk = makeMockSdk();
+    const openSvc = new PaymosPaymentProviderService({ paymosClient: openSdk }, BASE_OPTIONS);
+    await openSvc.initiatePayment({
+      amount: "49.50",
+      currency_code: "USDT",
+      context: { idempotency_key: "sess_open_net" },
+      data: { network: "near" },
+    });
+    expect(vi.mocked(openSdk.invoices.create).mock.calls[0][0].network).toBe("NEAR");
+  });
+
+  it("C2-02: prioritizes context.idempotency_key over input.data.session_id and rejects :r<n> revision suffixes on initiatePayment", async () => {
+    const sdk = makeMockSdk({
+      order: { externalId: "payses_medusa_idem_1", amount: "49.5", currency: "USDT", network: "TRC20" },
+    });
+    const svc = new PaymosPaymentProviderService({ paymosClient: sdk }, BASE_OPTIONS);
+
+    // context.idempotency_key MUST win over attacker-supplied input.data.session_id (even with :r1 suffix)
+    const out = await svc.initiatePayment({
+      amount: "49.50",
+      currency_code: "USDT",
+      context: { idempotency_key: "payses_medusa_idem_1" },
+      data: { session_id: "sess_victim:r1" },
+    });
+    expect(out.data.session_id).toBe("payses_medusa_idem_1");
+    expect(out.data.external_order_id).toBe("payses_medusa_idem_1");
+    expect(vi.mocked(sdk.invoices.create).mock.calls[0][0].externalOrderId).toBe(
+      "payses_medusa_idem_1"
+    );
+
+    // Without idempotency_key (or blank idempotency_key), initial sessionId ending in :r<n> MUST be rejected
+    const rejectSdk = makeMockSdk();
+    const rejectSvc = new PaymosPaymentProviderService({ paymosClient: rejectSdk }, BASE_OPTIONS);
+
+    for (const forgedSessionId of ["sess_victim:r1", "sess_victim:R2", "sess_victim:r0", ":r10"]) {
+      await expect(
+        rejectSvc.initiatePayment({
+          amount: "49.50",
+          currency_code: "USDT",
+          data: { session_id: forgedSessionId },
+        })
+      ).rejects.toThrow(/revision suffix/i);
+
+      await expect(
+        rejectSvc.initiatePayment({
+          amount: "49.50",
+          currency_code: "USDT",
+          context: { idempotency_key: "   " },
+          data: { session_id: forgedSessionId },
+        })
+      ).rejects.toThrow(/revision suffix/i);
+
+      await expect(
+        rejectSvc.initiatePayment({
+          amount: "49.50",
+          currency_code: "USDT",
+          context: { idempotency_key: forgedSessionId },
+        })
+      ).rejects.toThrow(/revision suffix/i);
+    }
+    expect(rejectSdk.invoices.create).not.toHaveBeenCalled();
+
+    // Clean fallback to safe input.data.session_id when idempotency_key is absent
+    const fallbackSdk = makeMockSdk({
+      order: { externalId: "sess_safe_fallback", amount: "10", currency: "USD" },
+    });
+    const fallbackSvc = new PaymosPaymentProviderService({ paymosClient: fallbackSdk }, BASE_OPTIONS);
+    const fallbackOut = await fallbackSvc.initiatePayment({
+      amount: "10.00",
+      currency_code: "USD",
+      data: { session_id: "sess_safe_fallback" },
+    });
+    expect(fallbackOut.data.session_id).toBe("sess_safe_fallback");
+    expect(vi.mocked(fallbackSdk.invoices.create).mock.calls[0][0].externalOrderId).toBe(
+      "sess_safe_fallback"
+    );
+  });
 });

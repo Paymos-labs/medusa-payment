@@ -10,7 +10,7 @@ Accept **USDT, USDC, USD1, DAI**, and gold-backed **XAUT** across **13 live main
 - **Hosted Checkout URL**: `initiatePayment` creates a Paymos invoice via [`@paymos/sdk`](https://github.com/Paymos-labs/typescript-sdk) and returns `checkout_url` inside payment session `data` so your storefront redirects buyers cleanly.
 - **Canonical Webhook Verification**: `getWebhookActionAndData` verifies `X-Webhook-Signature` (`t=<unix>,v1=<hex>[,v1=<hex>]`) with constant-time comparison, 300-second replay tolerance, and dual-secret rotation support.
 - **Reverse Verification on Authorize**: Re-fetches invoice state directly from the Paymos Merchant API before marking a session `authorized` / `captured`.
-- **Full Refunds**: Initiates full invoice refunds directly from Medusa Admin via `POST /v1/refunds`.
+- **Full Refunds**: Initiates full invoice refunds directly from Medusa Admin via `POST /v1/refunds`. Only exact full refunds of `paid` invoices are permitted; partial amounts and `paid_over` invoices are rejected fail-closed without calling Paymos.
 - **Zero Floating-Point Money Math**: Formats positive decimal strings cleanly for the Paymos Merchant API.
 
 ## Installation
@@ -40,7 +40,8 @@ export default defineConfig({
               apiSecret: process.env.PAYMOS_API_SECRET,
               projectId: process.env.PAYMOS_PROJECT_ID,
               webhookSecret: process.env.PAYMOS_WEBHOOK_SECRET,
-              // Optional: lock invoices to a specific network (e.g. "TRC20", "BASE", "SOL")
+              // Optional: server-lock crypto invoices to a specific network (e.g. "TRC20", "BASE", "SOL").
+              // When set, any mismatched client-supplied `data.network` is rejected; fiat invoices omit `network`.
               defaultNetwork: process.env.PAYMOS_DEFAULT_NETWORK,
               // Optional: defaults to "https://api.paymos.io"
               apiBaseUrl: process.env.PAYMOS_API_BASE_URL,
@@ -60,7 +61,7 @@ PAYMOS_API_KEY=pk_live_...
 PAYMOS_API_SECRET=sk_live_...
 PAYMOS_PROJECT_ID=00000000-0000-0000-0000-000000000000
 PAYMOS_WEBHOOK_SECRET=whsec_...
-# Optional: omit to let customers choose any enabled network on Paymos checkout
+# Optional: server-lock crypto invoices to one network (mismatched client requests are rejected); omit to let customers choose any enabled network on Paymos checkout
 PAYMOS_DEFAULT_NETWORK=
 ```
 

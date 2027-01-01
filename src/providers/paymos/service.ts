@@ -125,9 +125,15 @@ export class PaymosPaymentProviderService {
 
   async initiatePayment(input: InitiatePaymentInput): Promise<InitiatePaymentOutput> {
     const sessionId =
-      (typeof input.data?.session_id === "string" && input.data.session_id.trim()) ||
       (typeof input.context?.idempotency_key === "string" && input.context.idempotency_key.trim()) ||
+      (typeof input.data?.session_id === "string" && input.data.session_id.trim()) ||
       `medusa_${randomUUID()}`;
+
+    if (/:r\d+$/i.test(sessionId)) {
+      throw new Error(
+        `Invalid Paymos payment session identifier "${sessionId}": initial sessionId cannot end with a revision suffix (:r<n>).`
+      );
+    }
 
     return this.createInvoiceForSession(input, sessionId, sessionId, undefined, "initiatePayment");
   }
@@ -145,14 +151,28 @@ export class PaymosPaymentProviderService {
       throw new TypeError("currency_code is required to initiate a Paymos payment.");
     }
 
-    // D8-03: send `network` ONLY for crypto-priced currencies (USDT, USDC, USD1, DAI, XAUT).
+    // D8-03 / C2-01: send `network` ONLY for crypto-priced currencies (USDT, USDC, USD1, DAI, XAUT).
     // Fiat invoices (USD, EUR, etc.) must omit `network` so Paymos API does not return HTTP 400.
-    const network = isPaymosCryptoCurrency(currency)
-      ? normalizeNetworkCode(
-          (typeof input.data?.network === "string" ? input.data.network : undefined) ??
-            this.config.defaultNetwork
-        )
-      : undefined;
+    // When `defaultNetwork` is configured, enforce it as a server-side lock rather than a fallback.
+    let network: ReturnType<typeof normalizeNetworkCode>;
+    if (isPaymosCryptoCurrency(currency)) {
+      const configuredDefaultNetwork = normalizeNetworkCode(this.config.defaultNetwork);
+      const requestedNetworkRaw =
+        typeof input.data?.network === "string" && input.data.network.trim() !== ""
+          ? input.data.network
+          : undefined;
+      if (configuredDefaultNetwork !== undefined) {
+        if (requestedNetworkRaw !== undefined) {
+          const requestedNetwork = normalizeNetworkCode(requestedNetworkRaw);
+          if (requestedNetwork !== configuredDefaultNetwork) {
+            throw new Error("Requested payment network does not match configured defaultNetwork.");
+          }
+        }
+        network = configuredDefaultNetwork;
+      } else {
+        network = normalizeNetworkCode(requestedNetworkRaw);
+      }
+    }
 
     const createPayload: Parameters<PaymosSdkLike["invoices"]["create"]>[0] = {
       projectId: this.config.projectId,
